@@ -130,6 +130,7 @@ const (
 	assetKernel    = "kata-kernel"
 	assetImage     = "kata-image"
 	assetVirtiofsd = "virtiofsd"
+	assetCubeAgent = "cube-agent"
 
 	// guestImagePmemID names the virtio-pmem device that carries the guest
 	// image, in the VM config and so in every snapshot's config.json.
@@ -194,6 +195,7 @@ type actorContainer struct {
 // resolvedRuntime holds the concrete binary paths for a request, taken from fetched
 // runtime assets when present, else the process flags.
 type resolvedRuntime struct {
+	nativeFS  bool
 	chBinary  string // path to the cloud-hypervisor binary
 	virtiofsd string // path to virtiofsd (overlay RO lower); "" => "virtiofsd" on PATH
 }
@@ -213,6 +215,7 @@ func firstNonEmpty(vals ...string) string {
 func (s *AteWorkerService) resolveRuntime(paths map[string]string) resolvedRuntime {
 	return resolvedRuntime{
 		chBinary:  firstNonEmpty(paths[assetCH], s.chBinary),
+		nativeFS:  paths[assetCubeAgent] != "",
 		virtiofsd: paths[assetVirtiofsd],
 	}
 }
@@ -505,7 +508,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 		return err
 	}
 	defer func() {
-		if retErr != nil {
+		if retErr != nil && vfsdProc != nil {
 			vfsdProc.Stop()
 		}
 	}()
@@ -514,6 +517,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	apiSocket := filepath.Join(kata.VMDir(actorUID), "clh-api.sock")
 	chProc, client, err := ch.LaunchVMM(ctx, ch.LaunchVMMOptions{
 		Binary:      rr.chBinary,
+		SeccompLog:  p.assetPaths[assetCubeAgent] != "",
 		APISocket:   apiSocket,
 		Stdout:      slogWriter{ctx},
 		Stderr:      slogWriter{ctx},
@@ -535,13 +539,29 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	consoleLog := kata.ConsoleLogPath(actorUID)
 	vmCfg := buildVMConfig(actorUID, kernel, image, kparams, consoleLog, memMiB, vcpus,
 		agentInit(ctx, client.Info()), s.guestDebug)
+	if agentImage := paths[assetCubeAgent]; agentImage != "" {
+		vmCfg.Memory.Shared = false
+		vmCfg.Fs[0].Socket = ""
+		vmCfg.Fs[0].Backend = &ch.BackendFSConfig{SharedDir: kata.SharedDir(actorUID), AnnounceSubmounts: true}
+		vmCfg.Payload.Cmdline = "root=/dev/pmem0 rootflags=dax ro rootfstype=ext4 console=hvc0 panic=1 net.ifnames=0"
+		vmCfg.Pmem = append(vmCfg.Pmem, ch.PmemConfig{ID: "guest-agent", File: agentImage, DiscardWrites: true})
+		vmCfg.SysCtrl = true
+		vmCfg.Balloon = nil
+		for _, ctr := range ctrs {
+			if ctr.spec.Annotations == nil {
+				ctr.spec.Annotations = make(map[string]string)
+			}
+			ctr.spec.Annotations["cube.container.log_forwarding"] = "true"
+			ctr.spec.Annotations["cube.container.rootfs_bind"] = "true"
+		}
+	}
 	if err := client.CreateVM(ctx, vmCfg); err != nil {
 		return fmt.Errorf("while creating VM: %w", err)
 	}
 
 	// Network device: build the actor's tap and add a virtio-net to the created
 	// (pre-boot) VM with its FDs (SCM_RIGHTS).
-	tapFiles, err := setupActorTap(ctx, s.sandboxNetNS(actorUID), "tap0_kata", 1)
+	tapFiles, err := setupActorTap(ctx, s.sandboxNetNS(actorUID), "tap0_kata", 1, p.assetPaths[assetCubeAgent] != "")
 	if err != nil {
 		return fmt.Errorf("while building tap: %w", err)
 	}
@@ -554,7 +574,11 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	for _, f := range tapFiles {
 		fds = append(fds, int(f.Fd()))
 	}
-	if err := client.AddNetWithFDs(ctx, actorGuestMAC, 2*len(tapFiles), fds); err != nil {
+	var crossNetnsMTU []int
+	if p.assetPaths[assetCubeAgent] != "" {
+		crossNetnsMTU = append(crossNetnsMTU, actorTapMTUOf(ctx, s.sandboxNetNS(actorUID), "tap0_kata"))
+	}
+	if err := client.AddNetWithFDs(ctx, actorGuestMAC, 2*len(tapFiles), fds, crossNetnsMTU...); err != nil {
 		return fmt.Errorf("while adding net device: %w", err)
 	}
 
@@ -591,7 +615,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	}()
 
 	// Post-boot kata-agent setup: sandbox, guest networking, start each container.
-	if err := s.startActorContainers(ctx, ac, actorUID, vsockPath, ctrs); err != nil {
+	if err := s.startActorContainers(ctx, ac, actorUID, vsockPath, ctrs, p.assetPaths[assetCubeAgent] != ""); err != nil {
 		return err
 	}
 	tContainers := time.Now()
@@ -719,6 +743,9 @@ func (s *AteWorkerService) stageMergedRootfs(ctx context.Context, rr resolvedRun
 		if err := s.stageSystemInfoVolumes(ctx, id, actorDirs.GetSystemInfoVolumeRootsDir()); err != nil {
 			return nil, fmt.Errorf("while staging system-info volumes: %w", err)
 		}
+	}
+	if rr.nativeFS {
+		return nil, nil
 	}
 	vfsdLog, _ := os.OpenFile(virtiofsdLogPath(id), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	vfsdProc, err := kata.StartVirtiofsd(ctx, kata.VirtiofsdOptions{
@@ -857,7 +884,7 @@ func buildFsConfigs(id string) []ch.FsConfig {
 // does at boot: establish the sandbox once (mounting the kataShared virtio-fs base),
 // configure guest networking (eth0 IP/MAC/MTU + routes) once, then start each
 // container on its own overlay rootfs. On failure it dumps guest diagnostics.
-func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *kata.AgentClient, id, vsockPath string, ctrs []actorContainer) error {
+func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *kata.AgentClient, id, vsockPath string, ctrs []actorContainer, cube bool) error {
 	// Establish the agent sandbox + the kataShared virtio-fs mount (every
 	// container's merged rootfs, durable volumes, CSI volumes, and system-info
 	// volumes). All containers share it, so use the first container's hostname.
@@ -876,7 +903,7 @@ func (s *AteWorkerService) startActorContainers(ctx context.Context, ac *kata.Ag
 	// Configure guest networking (the shim's job): eth0 IP/MAC/MTU, routes, ARP.
 	mtu := uint64(actorTapMTUOf(ctx, s.sandboxNetNS(id), "tap0_kata"))
 	netCtx, netCancel := context.WithTimeout(ctx, 20*time.Second)
-	err = s.configureGuestNetwork(netCtx, ac, mtu)
+	err = s.configureGuestNetwork(netCtx, ac, mtu, cube)
 	netCancel()
 	if err != nil {
 		if s.guestDebug {
@@ -1042,7 +1069,7 @@ func tailString(s string, n int) string {
 // agent: configure eth0 (IP/MAC/MTU), install the connected + default routes, and
 // pin the gateway's ARP entry to its fixed MAC (so a restored guest's frozen
 // neighbor entry stays valid).
-func (s *AteWorkerService) configureGuestNetwork(ctx context.Context, ac *kata.AgentClient, mtu uint64) error {
+func (s *AteWorkerService) configureGuestNetwork(ctx context.Context, ac *kata.AgentClient, mtu uint64, cube bool) error {
 	if err := ac.UpdateInterface(ctx, &agentpb.Interface{
 		Device: actornet.ActorVethName,
 		Name:   actornet.ActorVethName,
@@ -1054,10 +1081,15 @@ func (s *AteWorkerService) configureGuestNetwork(ctx context.Context, ac *kata.A
 	}); err != nil {
 		return err
 	}
-	if err := ac.UpdateRoutes(ctx, []*agentpb.Route{
+	routes := []*agentpb.Route{
 		{Dest: actornet.ActorVethSubnet, Device: actornet.ActorVethName, Scope: uint32(unix.RT_SCOPE_LINK), Family: agentpb.IPFamily_v4},
 		{Dest: "", Gateway: actornet.ActorVethGateway, Device: actornet.ActorVethName, Family: agentpb.IPFamily_v4},
-	}); err != nil {
+	}
+	if cube {
+		// cube-agent preserves the kernel-created connected route.
+		routes = routes[1:]
+	}
+	if err := ac.UpdateRoutes(ctx, routes); err != nil {
 		return err
 	}
 	return ac.AddARPNeighbors(ctx, []*agentpb.ARPNeighbor{{

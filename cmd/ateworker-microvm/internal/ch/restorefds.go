@@ -48,6 +48,7 @@ type RestoredNet struct {
 // LaunchVMMOptions configures starting a bare VMM (no VM) for an FD-passing
 // restore.
 type LaunchVMMOptions struct {
+	SeccompLog bool
 	// Binary is the cloud-hypervisor executable (defaults to "cloud-hypervisor").
 	Binary string
 	// APISocket is the api-socket path the new VMM should listen on.
@@ -72,7 +73,11 @@ func LaunchVMM(ctx context.Context, o LaunchVMMOptions) (*child.Process, *Client
 	_ = os.Remove(o.APISocket)
 	// Deliberately NOT exec.CommandContext: the VMM must outlive the RPC whose
 	// ctx launched it. The caller owns cmd; WaitReady honors ctx.
-	cmd := exec.Command(bin, "--api-socket", o.APISocket)
+	args := []string{"--api-socket", o.APISocket}
+	if o.SeccompLog {
+		args = append(args, "--seccomp", "log", "-v")
+	}
+	cmd := exec.Command(bin, args...)
 	cmd.Stdout = o.Stdout
 	cmd.Stderr = o.Stderr
 	cmd.SysProcAttr = o.SysProcAttr
@@ -168,12 +173,18 @@ func (c *Client) RestoreWithNetFDs(ctx context.Context, sourceDir string, nets [
 // RestoreWithNetFDs. kata adds net this way between vm.create and vm.boot
 // (clh.go vmAddNetPut). mac may be empty (CH assigns one); numQueues should be
 // 2*queuePairs (rx+tx) and len(fds) == queuePairs.
-func (c *Client) AddNetWithFDs(ctx context.Context, mac string, numQueues int, fds []int) error {
+func (c *Client) AddNetWithFDs(ctx context.Context, mac string, numQueues int, fds []int, crossNetnsMTU ...int) error {
 	cfg := struct {
-		Mac       string `json:"mac,omitempty"`
-		NumQueues int    `json:"num_queues,omitempty"`
-		NumFDs    int    `json:"num_fds,omitempty"`
+		Mac        string `json:"mac,omitempty"`
+		NumQueues  int    `json:"num_queues,omitempty"`
+		NumFDs     int    `json:"num_fds,omitempty"`
+		OtherNetns bool   `json:"fds_from_other_netns,omitempty"`
+		MTU        int    `json:"mtu,omitempty"`
 	}{Mac: mac, NumQueues: numQueues, NumFDs: len(fds)}
+	if len(crossNetnsMTU) != 0 {
+		cfg.OtherNetns = true
+		cfg.MTU = crossNetnsMTU[0]
+	}
 	body, err := json.Marshal(cfg)
 	if err != nil {
 		return err

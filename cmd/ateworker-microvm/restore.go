@@ -288,7 +288,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	// Repoint the snapshot's per-actor paths to this actor's: its VMDir
 	// sockets and files, and the kernel and guest image atelet staged under
 	// this actor's own directory.
-	if err := rewriteSnapshotPaths(restoreDir, actorUID, kernel, image); err != nil {
+	if err := rewriteSnapshotPaths(restoreDir, actorUID, kernel, image, p.assetPaths); err != nil {
 		return fmt.Errorf("while rewriting snapshot paths: %w", err)
 	}
 	srcID := actorUID
@@ -353,7 +353,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 		return err
 	}
 	defer func() {
-		if retErr != nil {
+		if retErr != nil && vfsdProc != nil {
 			vfsdProc.Stop()
 		}
 	}()
@@ -377,7 +377,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 		}
 	}()
 	for i, nd := range netDevs {
-		files, terr := setupActorTap(ctx, s.sandboxNetNS(actorUID), fmt.Sprintf("tap%d_kata", i), nd.QueuePairs)
+		files, terr := setupActorTap(ctx, s.sandboxNetNS(actorUID), fmt.Sprintf("tap%d_kata", i), nd.QueuePairs, p.assetPaths[assetCubeAgent] != "")
 		if terr != nil {
 			return fmt.Errorf("while building restore tap for %s: %w", nd.ID, terr)
 		}
@@ -394,6 +394,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	tTap := time.Now()
 	chProc, client, err := ch.LaunchVMM(ctx, ch.LaunchVMMOptions{
 		Binary: rr.chBinary, APISocket: apiSocket, Stdout: slogWriter{ctx}, Stderr: slogWriter{ctx},
+		SeccompLog:  p.assetPaths[assetCubeAgent] != "",
 		SysProcAttr: leaf.SysProcAttr(),
 	})
 	if err != nil {
@@ -416,6 +417,10 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	//     the next snapshot stands on its own.
 	tLaunch := time.Now()
 	memMode := restoreMemMode(ctx, client.Info())
+	cube := p.assetPaths[assetCubeAgent] != ""
+	if cube {
+		memMode = ch.MemRestoreEager
+	}
 	slog.InfoContext(ctx, "restoring guest memory",
 		slog.String("mode", memMode), slog.String("vmm_version", client.Info().Version))
 	if err := client.RestoreWithNetFDs(ctx, restoreDir, restoredNets, memMode); err != nil {
@@ -431,8 +436,10 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	// failure after this point costs a re-download of the snapshot on retry.
 	maybeDropStagedMemoryImage(ctx, restoreDir, memMode, preserveRestoreDir)
 	dropActorSnapshotCacheAsync(restoreDir, memMode == ch.MemRestoreEager)
-	if err := client.Resume(ctx); err != nil {
-		return restoreGuestReadyError(ctx, "resuming restored guest", err)
+	if !cube {
+		if err := client.Resume(ctx); err != nil {
+			return restoreGuestReadyError(ctx, "resuming restored guest", err)
+		}
 	}
 	tResume := time.Now()
 
@@ -639,7 +646,7 @@ func restoreGuestReadyError(ctx context.Context, step string, err error) error {
 // with the actor, so the source actor's copies may be gone. How atelet
 // identifies the runtime (asset URLs today, a SandboxConfig hash later)
 // changes none of this. The overlay has no per-actor disk to repoint.
-func rewriteSnapshotPaths(snapshotDir, id, kernel, image string) error {
+func rewriteSnapshotPaths(snapshotDir, id, kernel, image string, assets ...map[string]string) error {
 	cfgPath := filepath.Join(snapshotDir, "config.json")
 	b, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -687,6 +694,14 @@ func rewriteSnapshotPaths(snapshotDir, id, kernel, image string) error {
 			}
 			switch tag, _ := fm["tag"].(string); tag {
 			case kata.FsTag:
+				if backend, ok := fm["backendfs_config"].(map[string]any); ok {
+					want := kata.SharedDir(id)
+					if backend["shared_dir"] != want {
+						backend["shared_dir"] = want
+						changed = true
+					}
+					continue
+				}
 				want := kata.VirtiofsdSocketPath(id)
 				if got, _ := fm["socket"].(string); got != want {
 					fm["socket"] = want
@@ -721,6 +736,14 @@ func rewriteSnapshotPaths(snapshotDir, id, kernel, image string) error {
 			guestImage = true
 			if got, _ := pmm["file"].(string); got != image {
 				pmm["file"] = image
+				changed = true
+			}
+		case "guest-agent":
+			if len(assets) != 1 || assets[0][assetCubeAgent] == "" {
+				return fmt.Errorf("snapshot config %q needs %s", cfgPath, assetCubeAgent)
+			}
+			if got, _ := pmm["file"].(string); got != assets[0][assetCubeAgent] {
+				pmm["file"] = assets[0][assetCubeAgent]
 				changed = true
 			}
 		default:

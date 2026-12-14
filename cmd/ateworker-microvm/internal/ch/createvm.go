@@ -34,6 +34,7 @@ type VmConfig struct {
 	Console  *ConsoleConfig  `json:"console,omitempty"`
 	Vsock    *VsockConfig    `json:"vsock,omitempty"`
 	Platform *PlatformConfig `json:"platform,omitempty"`
+	SysCtrl  bool            `json:"sys_ctrl,omitempty"`
 }
 
 // BalloonConfig configures the virtio-balloon device.
@@ -44,12 +45,19 @@ type BalloonConfig struct {
 
 // FsConfig is a virtio-fs device backed by a vhost-user (virtiofsd) socket. The
 // overlay rootfs path uses it as the RO lower; the guest mounts it via the FsTag.
+type BackendFSConfig struct {
+	SharedDir         string `json:"shared_dir"`
+	ReadOnly          bool   `json:"read_only"`
+	AnnounceSubmounts bool   `json:"announce_submounts"`
+}
+
 type FsConfig struct {
-	Tag        string `json:"tag"`
-	Socket     string `json:"socket"`
-	NumQueues  int32  `json:"num_queues,omitempty"`
-	QueueSize  int32  `json:"queue_size,omitempty"`
-	PciSegment int32  `json:"pci_segment,omitempty"`
+	Backend    *BackendFSConfig `json:"backendfs_config,omitempty"`
+	Tag        string           `json:"tag"`
+	Socket     string           `json:"socket,omitempty"`
+	NumQueues  int32            `json:"num_queues,omitempty"`
+	QueueSize  int32            `json:"queue_size,omitempty"`
+	PciSegment int32            `json:"pci_segment,omitempty"`
 }
 
 // PlatformConfig sets VM-wide platform options. NumPciSegments must be >1 when a

@@ -22,6 +22,8 @@ import (
 	"log/slog"
 	"os"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/vishvananda/netlink"
 
 	"go.ate.dev/substrate/internal/ateworker/actornet"
@@ -51,7 +53,7 @@ var gatewayHWAddr = actornet.MustParseMAC(gatewayMAC)
 
 // setupActorTap creates the guest's tap with a fixed gateway address and MAC.
 // Returns the FDs cloud-hypervisor adopts on boot or restore.
-func setupActorTap(ctx context.Context, actorNetNS netns.Handle, name string, queuePairs int) ([]*os.File, error) {
+func setupActorTap(ctx context.Context, actorNetNS netns.Handle, name string, queuePairs int, cube ...bool) ([]*os.File, error) {
 	var fds []*os.File
 	err := netns.Do(ctx, actorNetNS, func(ctx context.Context) error {
 		if old, lerr := netlink.LinkByName(name); lerr == nil {
@@ -71,6 +73,14 @@ func setupActorTap(ctx context.Context, actorNetNS netns.Handle, name string, qu
 			return fmt.Errorf("creating tap %q: %w", name, err)
 		}
 		fds = tap.Fds
+		if len(cube) == 1 && cube[0] {
+			// Cube receives the TAP from a different netns and skips name-based setup.
+			for _, file := range fds {
+				if err := unix.IoctlSetPointerInt(int(file.Fd()), unix.TUNSETVNETHDRSZ, 12); err != nil {
+					return fmt.Errorf("setting TAP virtio-net v1 header size: %w", err)
+				}
+			}
+		}
 		// Set the MAC after LinkAdd; tuntap creation ignores LinkAttrs.HardwareAddr.
 		// It must match the guest's snapshotted ARP entry.
 		link, err := netlink.LinkByName(name)
