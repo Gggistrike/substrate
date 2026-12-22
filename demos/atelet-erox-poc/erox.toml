@@ -1,0 +1,27 @@
+version = 1
+root = "/var/lib/erox-ate"
+address = "/run/erox-ate/snapshotter.sock"
+backend = "lazypull"
+
+[cache]
+chunk_size = 4194304
+disable_chunk_cache = true
+disable_backfill = true
+
+[frontend]
+type = "nbd"
+nbd_socket_dir = "/run/erox-ate-nbd"
+max_slots = 4
+nbd_num_conns = 4
+nbd_log_foreground_misses = true
+
+[status]
+address = "127.0.0.1:17777"
+runtime_meta_file = "/run/erox-ate-nbd/runtime.json"
+pidfile = "/run/erox-ate-nbd/daemon.pid"
+
+[native]
+enable_fallback = false
+
+[auto_convert]
+enable = false

@@ -1,0 +1,46 @@
+本地验证摘录。使用 fork 的 git archive 临时副本，Linux amd64。
+新增测试用本地 OCI Registry、Unix socket 模拟服务及临时 OverlayFS。
+没有连接线上集群或真实 EROX 设备。仅摘录测试结果，去掉临时端口与时间戳。
+
+go test -buildvcs=false -mod=vendor -p 7 -v -count=3 -shuffle=on -run '^TestErox' ./cmd/atelet
+go build -buildvcs=false -mod=vendor -p 7 -o <临时输出路径> ./cmd/atelet
+go test -buildvcs=false -mod=vendor -p 7 -count=1 ./cmd/atelet ./internal/imagecache
+
+v1.0.0 b34fbee742906494b5eb4f1f36987176bf8770a4
+-test.shuffle 1797868239371613112
+--- PASS: TestEroxSharedLower (0.00s)
+--- PASS: TestEroxView (0.00s)
+--- PASS: TestEroxSourceAndLayer (0.01s)
+--- PASS: TestEroxSharedLower (0.00s)
+--- PASS: TestEroxView (0.00s)
+--- PASS: TestEroxSourceAndLayer (0.00s)
+--- PASS: TestEroxSharedLower (0.00s)
+--- PASS: TestEroxView (0.00s)
+--- PASS: TestEroxSourceAndLayer (0.01s)
+PASS
+ok  	go.ate.dev/substrate/cmd/atelet	0.054s
+ok  	go.ate.dev/substrate/cmd/atelet	14.040s
+ok  	go.ate.dev/substrate/internal/imagecache	0.689s
+
+main 251fe2677cfb11b9e04b310766555443a7c447b1
+-test.shuffle 1797868200916718113
+--- PASS: TestEroxView (0.00s)
+--- PASS: TestEroxSharedLower (0.00s)
+--- PASS: TestEroxSourceAndLayer (0.01s)
+--- PASS: TestEroxView (0.00s)
+--- PASS: TestEroxSharedLower (0.00s)
+--- PASS: TestEroxSourceAndLayer (0.01s)
+--- PASS: TestEroxView (0.00s)
+--- PASS: TestEroxSharedLower (0.00s)
+--- PASS: TestEroxSourceAndLayer (0.01s)
+PASS
+ok  	go.ate.dev/substrate/cmd/atelet	0.066s
+ok  	go.ate.dev/substrate/cmd/atelet	44.797s
+ok  	go.ate.dev/substrate/internal/imagecache	1.243s
+
+部署配置检查
+两版均使用 sigs.k8s.io/yaml.YAMLToJSON 和 protojson.Unmarshal 解析模板。
+v1.0.0    erox-counter GOLDEN_SNAPSHOT_MODE_DISABLED
+main      erox-counter GOLDEN_SNAPSHOT_MODE_DISABLED
+用模拟转换 manifest 渲染战略合并补丁，kubectl patch --local 检查两个版本均通过。
+源摘要不匹配、多层加速制品两组负例均被 atelet.jq 拒绝。

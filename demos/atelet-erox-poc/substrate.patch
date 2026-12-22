@@ -1,0 +1,421 @@
+diff --git a/cmd/atelet/oci.go b/cmd/atelet/oci.go
+index c046a17..2d43fc0 100644
+--- a/cmd/atelet/oci.go
++++ b/cmd/atelet/oci.go
+@@ -119,6 +119,6 @@ func prepareOCIDirectory(ctx context.Context, imageCache *imagecache.Store, acto
+ 	g.Go(func() error {
+ 		var err error
+-		if img, err = imageCache.EnsureImage(gctx, ref); err != nil {
+-			return fmt.Errorf("in imageCache.EnsureImage(%q): %w", ref, err)
++		if img, err = ensureActorImage(gctx, imageCache, ref); err != nil {
++			return fmt.Errorf("preparing actor image %q: %w", ref, err)
+ 		}
+ 		return nil
+diff --git a/cmd/atelet/erox.go b/cmd/atelet/erox.go
+new file mode 100644
+index 0000000..e136729
+--- /dev/null
++++ b/cmd/atelet/erox.go
+@@ -0,0 +1,149 @@
++// Copyright 2026 The Agent Substrate Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package main
++
++import (
++	"context"
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"log/slog"
++	"os"
++	"path/filepath"
++	"slices"
++	"time"
++
++	snapshots "github.com/containerd/containerd/api/services/snapshots/v1"
++	"github.com/containerd/containerd/api/types"
++	"github.com/google/go-containerregistry/pkg/name"
++	"go.ate.dev/substrate/internal/imagecache"
++	"golang.org/x/sys/unix"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/credentials/insecure"
++	"google.golang.org/grpc/status"
++)
++
++const (
++	eroxSocket = "/run/erox-ate/snapshotter.sock"
++	eroxMounts = "/var/lib/erox-ate/mounts"
++	eroxShared = "/var/lib/ate/erox-poc"
++)
++
++// Only the node operator can select the source and blob. Image volumes
++// still use the original cache. Keep the view until the test node is drained.
++func ensureActorImage(ctx context.Context, cache *imagecache.Store, ref string) (*imagecache.Image, error) {
++	if src := os.Getenv("ATE_EROX_SOURCE"); src == "" || src != ref {
++		return cache.EnsureImage(ctx, ref)
++	}
++	start := time.Now()
++	blob, err := name.NewDigest(os.Getenv("ATE_EROX_BLOB"), name.StrictValidation)
++	if err != nil {
++		return nil, fmt.Errorf("invalid ATE_EROX_BLOB: %w", err)
++	}
++	img, err := cache.ImageMetadata(ctx, ref)
++	if err != nil {
++		return nil, fmt.Errorf("source metadata: %w", err)
++	}
++	artifact := "oci://" + blob.Name()
++	key := fmt.Sprintf("ate-poc-%x", sha256.Sum256([]byte(artifact)))
++	mount, err := eroxView(ctx, eroxSocket, key, artifact)
++	if err != nil {
++		return nil, fmt.Errorf("EROX %s: %w", key, err)
++	}
++	target := filepath.Join(eroxShared, "mounts", mount)
++	if err := checkErofs(target); err != nil {
++		return nil, err
++	}
++	layer := filepath.Join(eroxShared, "layers", key)
++	if err := linkLower(layer, target); err != nil {
++		return nil, err
++	}
++	img.LayerDirs = []string{layer}
++	slog.InfoContext(ctx, "EROX lower ready", "ref", ref, "key", key, "mount", target, "took", time.Since(start))
++	return img, nil
++}
++
++func eroxView(ctx context.Context, socket, key, artifact string) (string, error) {
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	defer cancel()
++	conn, err := grpc.NewClient("unix://"+socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
++	if err != nil {
++		return "", err
++	}
++	defer conn.Close()
++	client := snapshots.NewSnapshotsClient(conn)
++	req := &snapshots.MountsRequest{Snapshotter: "erox", Key: key}
++	current, err := client.Mounts(ctx, req)
++	if status.Code(err) == codes.NotFound {
++		view, e := client.View(ctx, &snapshots.ViewSnapshotRequest{Snapshotter: "erox", Key: key, Labels: map[string]string{
++			"io.anycache/backend": "oci", "io.anycache/artifact": artifact,
++		}})
++		if e == nil {
++			return eroxMount(key, view.GetMounts())
++		}
++		if status.Code(e) != codes.AlreadyExists {
++			return "", e
++		}
++		current, err = client.Mounts(ctx, req)
++	}
++	if err != nil {
++		return "", err
++	}
++	return eroxMount(key, current.GetMounts())
++}
++
++// EROX 4eb540b names NBD and local loop mounts by the first eight bytes
++// of SHA-256(key). Never accept a native overlay or an arbitrary host path.
++func eroxMount(key string, mounts []*types.Mount) (string, error) {
++	hash := sha256.Sum256([]byte(key))
++	id := fmt.Sprintf("%x", hash[:8])
++	if len(mounts) != 1 || mounts[0].GetType() != "bind" || mounts[0].GetSource() != filepath.Join(eroxMounts, id) ||
++		!slices.Contains(mounts[0].GetOptions(), "ro") || slices.Contains(mounts[0].GetOptions(), "rw") {
++		return "", fmt.Errorf("expected a single read-only EROX bind for %s", key)
++	}
++	return id, nil
++}
++
++func checkErofs(target string) error {
++	var st unix.Statfs_t
++	if err := unix.Statfs(target, &st); err != nil {
++		return fmt.Errorf("check propagated EROX mount %s: %w", target, err)
++	}
++	if st.Type != unix.EROFS_SUPER_MAGIC_V1 || st.Flags&unix.ST_RDONLY == 0 {
++		return fmt.Errorf("%s is not a read-only EROFS mount", target)
++	}
++	return nil
++}
++
++// Keep the layer metadata outside the read-only tree. FinalizeLayer sees
++// no whiteouts on this pre-merged image and writes its marker beside fs.
++func linkLower(layer, target string) error {
++	if err := os.MkdirAll(layer, 0700); err != nil {
++		return err
++	}
++	fs := filepath.Join(layer, "fs")
++	if err := os.Symlink(target, fs); !errors.Is(err, os.ErrExist) {
++		return err
++	}
++	got, err := os.Readlink(fs)
++	if err != nil {
++		return err
++	}
++	if got != target {
++		return fmt.Errorf("unexpected EROX target for %s: %q", layer, got)
++	}
++	return nil
++}
+diff --git a/internal/imagecache/erox.go b/internal/imagecache/erox.go
+new file mode 100644
+index 0000000..8370cb5
+--- /dev/null
++++ b/internal/imagecache/erox.go
+@@ -0,0 +1,60 @@
++// Copyright 2026 The Agent Substrate Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package imagecache
++
++import (
++	"context"
++	"fmt"
++
++	"github.com/google/go-containerregistry/pkg/name"
++	"github.com/google/go-containerregistry/pkg/v1/remote"
++)
++
++// ImageMetadata reads the pinned source manifest and config without pulling
++// layers. Only single-platform refs can be mapped to the PoC's one EROFS blob.
++func (s *Store) ImageMetadata(ctx context.Context, ref string) (*Image, error) {
++	parsed, err := s.parseRef(ref)
++	if err != nil {
++		return nil, err
++	}
++	d, ok := parsed.(name.Digest)
++	if !ok {
++		return nil, fmt.Errorf("EROX requires a digest-pinned image")
++	}
++	var out Image
++	err = s.withCredentials(ctx, parsed, func(opts []remote.Option) error {
++		img, err := remote.Image(d, opts...)
++		if err != nil {
++			return err
++		}
++		digest, err := img.Digest()
++		if err != nil {
++			return err
++		}
++		if digest.String() != d.DigestStr() {
++			return fmt.Errorf("pin the platform manifest %s, got %s", digest, d.DigestStr())
++		}
++		cf, err := img.ConfigFile()
++		if err != nil {
++			return err
++		}
++		out = Image{Digest: digest, Config: cf.Config}
++		return nil
++	})
++	if err != nil {
++		return nil, err
++	}
++	return &out, nil
++}
+diff --git a/cmd/atelet/erox_test.go b/cmd/atelet/erox_test.go
+new file mode 100644
+index 0000000..aecb204
+--- /dev/null
++++ b/cmd/atelet/erox_test.go
+@@ -0,0 +1,181 @@
++// Copyright 2026 The Agent Substrate Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++package main
++
++import (
++	"context"
++	"crypto/sha256"
++	"fmt"
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	snapshots "github.com/containerd/containerd/api/services/snapshots/v1"
++	"github.com/containerd/containerd/api/types"
++	v1 "github.com/google/go-containerregistry/pkg/v1"
++	"go.ate.dev/substrate/internal/imagecache"
++	"go.ate.dev/substrate/internal/roottest"
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++type eroxStub struct {
++	snapshots.UnimplementedSnapshotsServer
++	views atomic.Int32
++	mount *types.Mount
++}
++
++func (s *eroxStub) Mounts(_ context.Context, r *snapshots.MountsRequest) (*snapshots.MountsResponse, error) {
++	if r.Key != "poc" || r.Snapshotter != "erox" {
++		return nil, status.Error(codes.InvalidArgument, "bad key")
++	}
++	if s.views.Load() == 0 {
++		return nil, status.Error(codes.NotFound, "cold")
++	}
++	return &snapshots.MountsResponse{Mounts: []*types.Mount{s.mount}}, nil
++}
++func (s *eroxStub) View(_ context.Context, r *snapshots.ViewSnapshotRequest) (*snapshots.ViewSnapshotResponse, error) {
++	if r.Key != "poc" || r.Parent != "" || r.Snapshotter != "erox" || r.Labels["io.anycache/backend"] != "oci" || r.Labels["io.anycache/artifact"] != "oci://fixture" {
++		return nil, status.Error(codes.InvalidArgument, "bad view")
++	}
++	s.views.Add(1)
++	return &snapshots.ViewSnapshotResponse{Mounts: []*types.Mount{s.mount}}, nil
++}
++
++func TestEroxView(t *testing.T) {
++	socket := filepath.Join(t.TempDir(), "s")
++	l, err := net.Listen("unix", socket)
++	if err != nil {
++		t.Fatal(err)
++	}
++	hash := sha256.Sum256([]byte("poc"))
++	id := fmt.Sprintf("%x", hash[:8])
++	path := filepath.Join(eroxMounts, id)
++	stub := &eroxStub{mount: &types.Mount{Type: "bind", Source: path, Options: []string{"bind", "ro"}}}
++	server := grpc.NewServer()
++	snapshots.RegisterSnapshotsServer(server, stub)
++	go func() { _ = server.Serve(l) }()
++	t.Cleanup(server.Stop)
++	for range 2 {
++		got, err := eroxView(t.Context(), socket, "poc", "oci://fixture")
++		if err != nil || got != id {
++			t.Fatalf("mount %q, err %v", got, err)
++		}
++	}
++	if stub.views.Load() != 1 {
++		t.Fatal("did not reuse view")
++	}
++	for _, m := range []*types.Mount{
++		{Type: "overlay", Source: path, Options: []string{"ro"}},
++		{Type: "bind", Source: path, Options: []string{"rw"}},
++		{Type: "bind", Source: "/tmp", Options: []string{"ro"}},
++	} {
++		if _, err := eroxMount("poc", []*types.Mount{m}); err == nil {
++			t.Fatalf("accepted %v", m)
++		}
++	}
++	if checkErofs(t.TempDir()) == nil {
++		t.Fatal("accepted ordinary directory")
++	}
++}
++
++func TestEroxSourceAndLayer(t *testing.T) {
++	host := imageVolumeTestRegistry(t)
++	ref := pushTestImageWithConfig(t, host+"/poc:v1", v1.Config{User: "demo", Cmd: []string{"hello"}}, singleFileLayer(t, "original", "tar"))
++	cache := newImageVolumeStore(t)
++	img, err := cache.ImageMetadata(t.Context(), ref)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !strings.HasSuffix(ref, "@"+img.Digest.String()) || img.Config.User != "demo" || len(img.LayerDirs) != 0 {
++		t.Fatalf("bad metadata: %+v", img)
++	}
++	if _, err := cache.ImageMetadata(t.Context(), host+"/poc:v1"); err == nil {
++		t.Fatal("accepted mutable tag")
++	}
++	layer, target := filepath.Join(t.TempDir(), "layer"), t.TempDir()
++	if err := os.WriteFile(filepath.Join(target, "marker"), []byte("merged"), 0644); err != nil {
++		t.Fatal(err)
++	}
++	for range 2 {
++		if err := linkLower(layer, target); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := linkLower(layer, t.TempDir()); err == nil {
++		t.Fatal("changed live target")
++	}
++	if err := imagecache.FinalizeLayer(layer); err != nil {
++		t.Fatal(err)
++	}
++	img.LayerDirs = []string{layer}
++	if b, err := img.ReadFile("marker"); err != nil || string(b) != "merged" {
++		t.Fatalf("read: %s, %v", b, err)
++	}
++	t.Setenv("ATE_EROX_SOURCE", ref)
++	t.Setenv("ATE_EROX_BLOB", "bad")
++	if _, err := ensureActorImage(t.Context(), cache, ref); err == nil {
++		t.Fatal("silently fell back")
++	}
++	t.Setenv("ATE_EROX_SOURCE", ref+"-other")
++	native, err := ensureActorImage(t.Context(), cache, ref)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if b, err := native.ReadFile("original"); err != nil || string(b) != "tar" {
++		t.Fatalf("native: %s, %v", b, err)
++	}
++}
++
++// Exercise the actual worker mount path with an ordinary directory standing
++// in for the node's propagated EROFS mount.
++func TestEroxSharedLower(t *testing.T) {
++	roottest.Require(t, "overlay mount")
++	layer, target := filepath.Join(t.TempDir(), "layer"), t.TempDir()
++	if err := os.WriteFile(filepath.Join(target, "marker"), []byte("base"), 0644); err != nil {
++		t.Fatal(err)
++	}
++	if err := linkLower(layer, target); err != nil {
++		t.Fatal(err)
++	}
++	actor := func() string {
++		bundle := t.TempDir()
++		if err := imagecache.WriteSpec(bundle, &imagecache.OverlaySpec{Layers: []string{layer}}); err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() {
++			if err := imagecache.UnmountAllUnder(bundle); err != nil {
++				t.Error(err)
++			}
++		})
++		if err := imagecache.SetupBundleRootfs(bundle); err != nil {
++			t.Fatal(err)
++		}
++		return filepath.Join(bundle, "rootfs", "marker")
++	}
++	a, b := actor(), actor()
++	if err := os.WriteFile(a, []byte("private"), 0644); err != nil {
++		t.Fatal(err)
++	}
++	for path, want := range map[string]string{a: "private", b: "base", filepath.Join(target, "marker"): "base"} {
++		if got, err := os.ReadFile(path); err != nil || string(got) != want {
++			t.Fatalf("%s: %s, %v", path, got, err)
++		}
++	}
++}
