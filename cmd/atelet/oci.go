@@ -118,8 +118,8 @@ func prepareOCIDirectory(ctx context.Context, imageCache *imagecache.Store, acto
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
 		var err error
-		if img, err = imageCache.EnsureImage(gctx, ref); err != nil {
-			return fmt.Errorf("in imageCache.EnsureImage(%q): %w", ref, err)
+		if img, err = ensureActorImage(gctx, imageCache, ref); err != nil {
+			return fmt.Errorf("preparing actor image %q: %w", ref, err)
 		}
 		return nil
 	})
